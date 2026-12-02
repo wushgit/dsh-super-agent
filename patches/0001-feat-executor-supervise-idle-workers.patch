@@ -1,0 +1,323 @@
+From b10e8ed6f084276351b36880b2141d1749b7e554 Mon Sep 17 00:00:00 2001
+From: wushgit <16495822+wushgit@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 20:49:31 +0800
+Subject: [PATCH] feat(executor): remind a worker that stopped without a report
+ to continue
+
+---
+ docs/003-execution.md             |  6 ++-
+ src/core/engine.ts                |  9 ++++-
+ src/core/index.ts                 |  1 +
+ src/core/tickets.ts               | 16 ++++++++
+ src/executor/dsh.ts               | 64 +++++++++++++++++++++++++++++--
+ tests/core-engine.spec.ts         | 13 +++++++
+ tests/runtime-concurrency.spec.ts | 30 +++++++++++++++
+ 7 files changed, 134 insertions(+), 5 deletions(-)
+
+diff --git a/docs/003-execution.md b/docs/003-execution.md
+index bc563bb..2dbcaa2 100644
+--- a/docs/003-execution.md
++++ b/docs/003-execution.md
+@@ -46,6 +46,10 @@ Stopping or restarting the plugin inside the DeepSeek Harness process uses the s
+ 
+ Worker subagents, including nested ones, use DeepSeek Harness's `standard` preset with the worker's permissions. They retain only the worker's allowed work tools, and lose those tools when the Ticket ends. Under `standard`, a shell command moves to the background after 60 seconds. A subagent's jobs are killed when it ends.
+ 
++### Supervision
++
++A worker that ends its turn without a report leaves the Ticket waiting, and its work may be unfinished. The Executor reminds it to continue: a minute after the turn ended it queues a text Input that tells the worker to go on and to report `ready`, or `dropped` when nothing remains, which wakes it in a worker slot as any Input does. Every later turn that ends without a report arms another reminder, with the wait doubling up to 30 minutes. A `ready`, `dropped`, `blocked` or `failed` Report, a person's message, a stop or the end of the Assignment ends the reminders, so a worker that marked the task complete is not disturbed again.
++
+ ### Preparing a Ticket directory
+ 
+ Before the first Assignment, if the Ticket directory does not exist, the prepare command runs once with `sh` in the execution root: the command of the Ticket's Source when `executor.prepareBySource` has one, else `executor.prepare`. It has ten minutes to finish. Without a prepare command, the worker starts in an empty directory, and a Source whose override is empty starts in one even while the default command fetches a repository that is unreachable.
+@@ -56,7 +60,7 @@ A failed command fails the Ticket and records its output. A retry or a person's
+ 
+ A Ticket holds a worker slot from the start of a launch, including preparation, or from the delivery that wakes its idle Executor. It also holds the slot throughout an active turn.
+ 
+-The configured concurrency limit applies to these slots, with one extra slot for a person's message or a status request. Such a wake can use the extra slot when normal slots are full, and takes the next free slot before a new launch. New work therefore cannot prevent a person from continuing an existing Ticket.
++The configured concurrency limit applies to these slots, with one extra slot for a person's message, a status request or a supervisor's reminder. Such a wake can use the extra slot when normal slots are full, and takes the next free slot before a new launch. New work therefore cannot prevent a person from continuing an existing Ticket.
+ 
+ Other Inputs, such as CI results, wait for a normal slot. A launch waits in `working / queued` until a slot is free. Launches run concurrently, so a slow prepare command delays only its own Ticket.
+ 
+diff --git a/src/core/engine.ts b/src/core/engine.ts
+index 5cf51cf..bf04c36 100644
+--- a/src/core/engine.ts
++++ b/src/core/engine.ts
+@@ -125,6 +125,13 @@ export class Engine {
+    * @throws UserError when the ticket is unknown.
+    */
+   requestStatus(ticketId: string): boolean { return this.repo.atomic(() => this.tickets.requestStatus(ticketId)) }
++  /**
++   * The Executor's fact that a worker ended its turn without a report: queue a reminder for it to continue, which wakes it in
++   * a worker slot. Leaves alone a ticket that ended, has no running assignment, or waits on a person.
++   * @returns whether the reminder was queued.
++   * @throws UserError when the ticket is unknown.
++   */
++  supervise(ticketId: string, text: string): boolean { return this.repo.atomic(() => this.tickets.supervise(ticketId, text)) }
+   /**
+    * Queue a message for the Channel its purpose names: an acknowledgement or an answer goes where the person's message was
+    * written, attention where the message that raised the question was, else, like a result, to the conversation the ticket
+@@ -271,4 +278,4 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
+ export type EngineForSettings = Pick<Engine, 'policyChanged'>
+ /** What the Executor tells the Engine, and what its workers ask of it. */
+ export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
+-  | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply' | 'settleModel'>
++  | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply' | 'settleModel' | 'supervise'>
+diff --git a/src/core/index.ts b/src/core/index.ts
+index 143058b..a9f8166 100644
+--- a/src/core/index.ts
++++ b/src/core/index.ts
+@@ -6,5 +6,6 @@ export { Engine, type EngineForExecutor, type EngineForMainSession, type EngineF
+ export { UserError, USER_ERRORS, type UserErrorCode } from './errors.ts'
+ export { REASONS, reasonText, said, type Reason, type ReasonCode } from './reasons.ts'
+ export { MemoryRepositories } from './memory.ts'
++export { SUPERVISION_REQUEST } from './tickets.ts'
+ export { canRetry, ticketStage, type TicketStage } from './stage.ts'
+ export { key } from './ids.ts'
+diff --git a/src/core/tickets.ts b/src/core/tickets.ts
+index c7d2a27..bc24e4d 100644
+--- a/src/core/tickets.ts
++++ b/src/core/tickets.ts
+@@ -19,6 +19,9 @@ export const automatic = (input: TicketInput | undefined): boolean => input?.kin
+ const readBefore = (input: Extract<TicketInput, { kind: 'trigger' }>, until: string): boolean => input.readAt === undefined
+   ? (input.deliveredAt && input.deliveredAt > input.at ? input.deliveredAt : input.at) <= until : !!input.readAt && input.readAt < until
+ const STATUS_REQUEST = 'Report the current ticket status with orchestrator_report. This is a status-only request: do not resume implementation or perform external actions.'
++/** What a supervisor's reminder to a worker that ended a turn without a report says; it asks for the work to go on, not for a status. */
++export const SUPERVISION_REQUEST = 'Supervisor: your previous turn ended without a report and this ticket is still open. Continue the assigned work now. '
++  + 'When it is complete, report ready; when nothing remains, report dropped. Do not end a turn without a report.'
+ 
+ /**
+  * Manages each ticket's lifecycle: creates the ticket for an accept decision with its Mandate, Subscriptions, and first
+@@ -153,6 +156,19 @@ export class Tickets extends EnginePart {
+     this.addInput(ticket, { id: `status:${ticketId}:${ticket.updatedAt}`, kind: 'text', text: STATUS_REQUEST, at: this.now() })
+     return true
+   }
++  /**
++   * Remind a running worker that ended its turn without a report to continue; the input wakes it in a worker slot.
++   * Leaves alone a ticket that ended, has no running assignment, or waits on a person.
++   * @returns whether the reminder was queued.
++   * @throws UserError when the ticket is unknown.
++   */
++  supervise(ticketId: string, text: string): boolean {
++    const ticket = this.require(ticketId)
++    const assignment = runningAssignment(ticket)
++    if (!liveTicket(ticket) || !assignment || waitsForPerson(ticket)) return false
++    this.addInput(ticket, { id: key('input', ticketId, 'supervisor', assignment.id, String(ticket.inputs.length)), kind: 'text', text, at: this.now() })
++    return true
++  }
+   /**
+    * Stops a ticket on behalf of a human, ending any active assignments.
+    * @throws UserError when the ticket is unknown.
+diff --git a/src/executor/dsh.ts b/src/executor/dsh.ts
+index 7c50cb5..dac00cf 100644
+--- a/src/executor/dsh.ts
++++ b/src/executor/dsh.ts
+@@ -4,7 +4,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
+ import type { Agent } from '@deepseek-ai/dsh-agent'
+ import { mkdir, rmdir, stat } from 'node:fs/promises'
+ import { dirname, join } from 'node:path'
+-import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
++import { key, latestAssignment, latestReport, liveTicket, runningAssignment, SUPERVISION_REQUEST, threadKey, waitsForPerson } from '../core/index.ts'
+ import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, ExecutionModel, Executor, Mandate, PolicyEffect, Ticket, TicketInput,
+   Trigger } from '../core/index.ts'
+ import { applyRoleModel } from '../app/role-models.ts'
+@@ -31,6 +31,8 @@ const PREPARE_TIMEOUT_MS = 10 * 60_000
+ const TRANSIENT_TRIES = 3, TRANSIENT_BACKOFF_MS = 15_000
+ /** How long a worker's background work may run on after its turn ended before it is stopped and the worker reported waiting. */
+ const BACKGROUND_LIMIT_MS = 30 * 60_000
++/** How long a worker that ended its turn without a report waits for the supervisor's first reminder, and the longest wait between reminders. */
++const SUPERVISION_DELAY_MS = 60_000, SUPERVISION_MAX_DELAY_MS = 30 * 60_000
+ /** How long a host stop waits for the workers' background work to stop. */
+ const SHUTDOWN_STOP_MS = 10_000
+ /** How long a worker that goes on after a passing failure waits for a worker slot, or for processing to resume, between looks. */
+@@ -62,7 +64,7 @@ export interface ExecutorHost {
+   readonly context: Context
+   /** Where the Executor reports what happened to Assignments and Inputs. */
+   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
+-    | 'assignmentInterrupted' | 'settleModel'>
++    | 'assignmentInterrupted' | 'settleModel' | 'supervise'>
+   readonly store: Pick<Store, 'tickets' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
+   /** Durable effect queue through which launches and input deliveries run. */
+   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
+@@ -231,6 +233,8 @@ export class DshExecutor implements Executor {
+   private readonly personal = new Map<string, string>()
+   /** The timers of workers that go on after a passing failure, which dispose clears. */
+   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
++  /** Supervisor reminders waiting for workers that ended a turn without a report, by Assignment ID, with how many were queued. */
++  private readonly supervision = new Map<string, { attempts: number; timer?: ReturnType<typeof setTimeout> }>()
+   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
+   constructor(private readonly host: ExecutorHost) {
+     this.slots = new WorkerSlots(() => host.store.tickets.open().filter(ticket => this.running(ticket)).map(ticket => ticket.id),
+@@ -374,6 +378,7 @@ export class DshExecutor implements Executor {
+    */
+   stop(ticket: Ticket, assignment: Assignment, reason: string): void {
+     this.transient.delete(assignment.id); this.transient.delete(`launch:${assignment.id}`)
++    this.disarmSupervision(assignment.id)
+     const report = assignment.report
+     const busy = !!assignment.deliveredAt && !!report && assignment.deliveredAt >= report.at
+     const ownTurn = (report?.state === 'ready' || report?.state === 'dropped') && !busy
+@@ -433,6 +438,8 @@ export class DshExecutor implements Executor {
+   }
+   /** Records a `failed` report on the ticket and relays the failure to the main Session in one transaction. */
+   private failed(ticketId: string, summary: string): void {
++    const ticket = this.host.store.tickets.get(ticketId)
++    if (ticket) this.disarmSupervision(runningAssignment(ticket)?.id ?? '')
+     this.host.store.atomic(() => {
+       const updated = this.host.engine.report(ticketId, { state: 'failed', summary })
+       this.relay(resultRelay(updated, 'failed', summary))
+@@ -538,6 +545,7 @@ export class DshExecutor implements Executor {
+     for (const dispose of this.disposers.splice(0)) dispose()
+     for (const timer of this.timers) clearTimeout(timer)
+     this.timers.clear()
++    this.supervision.clear()
+   }
+   /**
+    * Reconciles running and pending assignments across open tickets after a host restart: notifies Engine of interrupted
+@@ -621,8 +629,54 @@ export class DshExecutor implements Executor {
+       }))
+     }
+   }
++  /** Clears the supervisor timer of an Assignment, keeping how many reminders it already queued. */
++  private clearSupervision(assignmentId: string): void {
++    const state = this.supervision.get(assignmentId)
++    if (!state?.timer) return
++    clearTimeout(state.timer)
++    this.timers.delete(state.timer)
++    state.timer = undefined
++  }
++  /** Forgets an Assignment's supervisor reminders, when its worker handed off, failed or stopped. */
++  private disarmSupervision(assignmentId: string): void {
++    if (!this.supervision.has(assignmentId)) return
++    this.clearSupervision(assignmentId)
++    this.supervision.delete(assignmentId)
++  }
++  /**
++   * Arms a reminder to the worker of `ticketId`'s running Assignment, which ended its turn without a report: after a wait that
++   * doubles from the first delay to the longest one, queue the `SUPERVISION_REQUEST` text Input, so the Executor wakes the
++   * worker in a worker slot. A turn that starts first disarms it, and its own end arms the next reminder; a worker that reports
++   * `ready` or `dropped`, a person's message or a stop ends the reminders.
++   */
++  private armSupervision(ticketId: string, assignmentId: string): void {
++    if (this.host.closing()) return
++    const state = this.supervision.get(assignmentId) ?? { attempts: 0 }
++    this.supervision.set(assignmentId, state)
++    if (state.timer) clearTimeout(state.timer)
++    state.timer = undefined
++    const delay = Math.min(SUPERVISION_DELAY_MS * 2 ** Math.min(state.attempts, 10), SUPERVISION_MAX_DELAY_MS)
++    const timer = setTimeout(() => {
++      this.timers.delete(timer); state.timer = undefined
++      const ticket = this.host.store.tickets.get(ticketId)
++      const assignment = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
++      if (!ticket || !assignment || assignment.id !== assignmentId || this.host.closing()) { this.supervision.delete(assignmentId); return }
++      // A turn that started meanwhile is the worker's own progress; its end arms the next reminder.
++      if (this.host.context.agents.get(workerSessionId(ticketId) as SessionId)?.status !== 'idle' || this.settling.has(ticketId)) return
++      // A paused host holds the reminder for the pass that resumes, rather than queueing one per interval.
++      if (this.host.paused()) { this.armSupervision(ticketId, assignmentId); return }
++      if (waitsForPerson(ticket)) { this.supervision.delete(assignmentId); return }
++      state.attempts++
++      this.host.engine.supervise(ticketId, SUPERVISION_REQUEST)
++    }, delay)
++    timer.unref?.()
++    state.timer = timer
++    this.timers.add(timer)
++  }
+   private async workerIdle(ticket: Ticket, idle: Assignment, agent: Agent): Promise<void> {
+     await agent.whenIdle()
++    // A turn that starts or ends replaces whatever reminder the supervisor waited for; whether another follows is decided below.
++    this.clearSupervision(idle.id)
+     // A turn that failed for a passing reason goes on after its backoff, which is no end of the turn.
+     if (this.resuming.has(idle.id) || agent.status !== 'idle') return
+     // A turn that ended as turns do starts the count of passing failures again.
+@@ -645,6 +699,7 @@ export class DshExecutor implements Executor {
+     const report = runningAssignment(before)?.report, person = this.personal.get(ticket.id)
+     // The worker read what reached it before a turn that ended: one it handed off with, or one whose background work ended.
+     if (handedOff(before) && !(report && person && person > report.at)) {
++      this.disarmSupervision(idle.id)
+       this.host.engine.turnEnded(ticket.id, idle.id)
+       this.handOff(ticket.id, agent)
+       return
+@@ -678,7 +733,7 @@ export class DshExecutor implements Executor {
+         : `Subagents still ran ${minutes} minutes after the worker's turn ended.`
+     }
+     // The worker may have reported while its turn ended; a blocked or failed report a person's message has lifted is stale.
+-    if (handedOff(current)) return
++    if (handedOff(current)) { this.disarmSupervision(idle.id); return }
+     const last = agent.session.snapshotEvents().filter(event => event.type === 'assistant/message').at(-1)
+     const text = last?.type === 'assistant/message'
+       ? last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim() : ''
+@@ -692,5 +747,8 @@ export class DshExecutor implements Executor {
+         this.relay(resultRelay(updated, 'waiting', 'Worker ended without a status report. Use orchestrator_ticket_request_status to request one.'))
+       }
+     })
++    // The ticket waits for a Trigger, but its work may be unfinished: the supervisor reminds this worker to continue, and
++    // reminds it again whenever a later turn ends without a report, until it reports ready, dropped, blocked or failed.
++    this.armSupervision(ticket.id, idle.id)
+   }
+ }
+diff --git a/tests/core-engine.spec.ts b/tests/core-engine.spec.ts
+index 733d134..196757f 100644
+--- a/tests/core-engine.spec.ts
++++ b/tests/core-engine.spec.ts
+@@ -1130,6 +1130,19 @@ describe('ticket commands', () => {
+     expect(h.executor.stop).toHaveBeenCalledOnce()
+     expect(h.executor.start).toHaveBeenLastCalledWith(expect.objectContaining({ id: ticketId }), retried.assignments[1])
+   })
++  it('queues a supervisor reminder only for a running worker that waits on nobody', () => {
++    const h = harness()
++    const ticketId = accepted(h).ticketId!
++    h.engine.report(ticketId, { state: 'waiting', summary: 'idle' })
++    expect(h.engine.supervise(ticketId, 'Continue the work')).toBe(true)
++    expect(h.repo.tickets.get(ticketId)!.inputs).toEqual(expect.arrayContaining([
++      expect.objectContaining({ kind: 'text', text: 'Continue the work' })]))
++    // A worker waiting on a person is theirs, and a ticket that ended needs no reminder.
++    h.engine.report(ticketId, { state: 'blocked', summary: 'Which one?' })
++    expect(h.engine.supervise(ticketId, 'Continue the work')).toBe(false)
++    h.engine.report(ticketId, { state: 'ready', summary: 'Done' })
++    expect(h.engine.supervise(ticketId, 'Continue the work')).toBe(false)
++  })
+ })
+ describe('failed deliveries', () => {
+   it('forgets a failed delivery once a new Assignment takes over or the ticket ends', () => {
+diff --git a/tests/runtime-concurrency.spec.ts b/tests/runtime-concurrency.spec.ts
+index 1a7eac3..58744d2 100644
+--- a/tests/runtime-concurrency.spec.ts
++++ b/tests/runtime-concurrency.spec.ts
+@@ -788,6 +788,36 @@ it('wakes an idle worker for a status request in the slot kept for a person, whi
+   expect(h.runtime.store.tickets.get(one.ticket.id)!.undelivered).toEqual([])
+   expect(h.agents.get(one.sessionId)!.status).toBe('running')
+ })
++it('reminds a worker that ended its turn without a report to continue after a minute', async () => {
++  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
++  const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
++  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
++  try {
++    idle(one.sessionId)
++    await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
++    // The supervisor leaves the worker alone for the first minute, then queues a text Input that wakes it.
++    await vi.advanceTimersByTimeAsync(59_000)
++    expect(ticket().inputs.some(input => input.kind === 'text')).toBe(false)
++    await vi.advanceTimersByTimeAsync(1_000)
++    await h.runtime.idle()
++    expect(ticket().inputs).toEqual(expect.arrayContaining([
++      expect.objectContaining({ kind: 'text', text: expect.stringContaining('Continue the assigned work') })]))
++    expect(h.agents.get(one.sessionId)!.status).toBe('running')
++  } finally { vi.useRealTimers() }
++})
++it('stops reminding a worker that marked the task ready', async () => {
++  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
++  const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
++  await h.runTool(one.sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done.' })
++  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
++  try {
++    idle(one.sessionId)
++    await h.runtime.idle()
++    await vi.advanceTimersByTimeAsync(5 * 60_000)
++    await h.runtime.idle()
++    expect(ticket().inputs.some(input => input.kind === 'text')).toBe(false)
++  } finally { vi.useRealTimers() }
++})
+ it('tells a passing failure of the provider or the network from one that a later try would meet again', () => {
+   for (const error of [Object.assign(new Error('x'), { status: 429 }), Object.assign(new Error('x'), { status: 503 }),
+     Object.assign(new Error('connect'), { code: 'ECONNRESET' }), new TypeError('fetch failed'), new Error('getaddrinfo EAI_AGAIN api.example.com')]) {
+-- 
+2.43.0
+
